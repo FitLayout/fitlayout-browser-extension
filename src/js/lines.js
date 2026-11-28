@@ -78,39 +78,86 @@ var fitlayoutScrollEnabled = false;
 		       rect.top    < clip.bottom;
 	}
 
-	function getCaretOffset(x, y) {
-		if (document.caretPositionFromPoint) {
-			// W3C standard (Firefox, Chrome 128+)
-			const pos = document.caretPositionFromPoint(x, y);
-			return pos ? pos.offset : null;
-		} else if (document.caretRangeFromPoint) {
-			// Non-standard fallback (Chrome/Safari)
-			const range = document.caretRangeFromPoint(x, y);
-			return range ? range.startOffset : null;
+	// a shared range used for measuring character positions
+	var measureRange = document.createRange();
+
+	/**
+	 * Returns the vertical center of the first non-empty client rectangle
+	 * of the character at a given offset in a text node, or null when the
+	 * character produces no rectangle (e.g. collapsed whitespace).
+	 * Uses Range measurement, so it does not depend on hit-testing: it is not
+	 * affected by overlays covering the text (cookie banners, fixed headers,
+	 * stretched links), by clipping or by the current scroll position.
+	 */
+	function getCharCenterY(textNode, offset) {
+		measureRange.setStart(textNode, offset);
+		measureRange.setEnd(textNode, offset + 1);
+		const rects = measureRange.getClientRects();
+		for (let i = 0; i < rects.length; i++) {
+			if (rects[i].width > 0 || rects[i].height > 0) {
+				return rects[i].y + rects[i].height / 2;
+			}
 		}
 		return null;
 	}
 
 	/**
-	 * Like getCaretOffset but returns null if the caret position belongs to a
-	 * different node than element's text node. This prevents using a garbage
-	 * offset from an unrelated element when the target coordinates are outside
-	 * an overflow:hidden boundary (the clipped content is not hit-testable there).
+	 * Like getCharCenterY but characters without a rectangle take the position
+	 * of the next measurable character (so collapsed whitespace goes with the
+	 * following text); +Infinity when there is no measurable character left.
 	 */
-	function getCaretOffsetInElement(element, x, y) {
-		const textNode = element.firstChild;
-		if (document.caretPositionFromPoint) {
-			const pos = document.caretPositionFromPoint(x, y);
-			if (pos && pos.offsetNode === textNode)
-				return pos.offset;
-			return null;
-		} else if (document.caretRangeFromPoint) {
-			const range = document.caretRangeFromPoint(x, y);
-			if (range && range.startContainer === textNode)
-				return range.startOffset;
-			return null;
+	function getCharLineY(textNode, offset, len) {
+		for (let i = offset; i < len; i++) {
+			const y = getCharCenterY(textNode, i);
+			if (y !== null) {
+				return y;
+			}
 		}
-		return null;
+		return Infinity;
+	}
+
+	/**
+	 * Groups client rectangles to lines (consecutive rectangles with the same y).
+	 * @returns a list of {first: index of the first rect, mid: vertical center}
+	 */
+	function groupLines(rects) {
+		let lines = [];
+		let lastY = null;
+		for (let i = 0; i < rects.length; i++) {
+			if (lastY === null || rects[i].y !== lastY) {
+				lines.push({ first: i, mid: rects[i].y + rects[i].height / 2 });
+				lastY = rects[i].y;
+			}
+		}
+		return lines;
+	}
+
+	/**
+	 * Computes the text offsets where the individual lines start. For every
+	 * line boundary, it performs a binary search for the first character whose
+	 * vertical center lies below the midpoint between the two line centers.
+	 * @param {Text} textNode the text node
+	 * @param {*} lines the lines as returned by groupLines()
+	 * @returns the list of start offsets (the first one is always 0)
+	 */
+	function findLineBreaks(textNode, lines) {
+		const len = textNode.length;
+		let breaks = [0];
+		for (let k = 1; k < lines.length; k++) {
+			const threshold = (lines[k - 1].mid + lines[k].mid) / 2;
+			let lo = breaks[k - 1];
+			let hi = len;
+			while (lo < hi) {
+				const mid = (lo + hi) >> 1;
+				if (getCharLineY(textNode, mid, len) >= threshold) {
+					hi = mid;
+				} else {
+					lo = mid + 1;
+				}
+			}
+			breaks.push(lo);
+		}
+		return breaks;
 	}
 
 	/**
@@ -118,71 +165,58 @@ var fitlayoutScrollEnabled = false;
 	 * @param {Element} xx the XX element to be processed.
 	 */
 	function createLines(xx) {
-		const clip = getClipRect(xx);
+		const textNode = xx.firstChild;
 		const allRects = Array.from(xx.getClientRects());
+		if (allRects.length <= 1 || !textNode || textNode.nodeType !== Node.TEXT_NODE) {
+			return allRects.length;
+		}
+		const allLines = groupLines(allRects);
+		if (allLines.length <= 1) {
+			return allRects.length; // multiple rectangles on a single line: nothing to split
+		}
+		// lines starting with a rectangle clipped by an overflow:hidden/clip ancestor are dropped
+		const clip = getClipRect(xx);
 		const firstClippedIdx = allRects.findIndex(r => !isRectVisible(r, clip));
-		const rects = firstClippedIdx === -1 ? allRects : allRects.slice(0, firstClippedIdx);
-		// Compute the text offset where the first clipped line begins so the last
-		// visible XL element is truncated there rather than extending to text.length.
-		// getCaretOffsetInElement returns null if the coordinates hit a different
-		// element (overflow:hidden clips the content from hit-testing), in which
-		// case splitTextByLines falls back to text.length.
-		let endOffset = null;
-		if (firstClippedIdx !== -1 && rects.length > 0) {
-			// Probe at the right edge of the last visible rect. That coordinate is
-			// within the rendered area so caretPositionFromPoint reliably hits our
-			// text node; at a line's right edge the caret lands just after the last
-			// character, which equals the start of the first invisible line.
-			const lastVisible = rects[rects.length - 1];
-			endOffset = getCaretOffsetInElement(xx, lastVisible.right - 1, lastVisible.y + lastVisible.height / 2);
-		}
-		if (rects.length > 1) {
-			const parent = xx.parentElement;
-			lines = splitTextByLines(xx, xx.textContent, rects, endOffset);
-			xx.innerText = '';
-			for (var line of lines) {
-				parent.insertBefore(line, xx);
+		let lineCnt = allLines.length;
+		if (firstClippedIdx !== -1) {
+			lineCnt = allLines.findIndex(l => l.first >= firstClippedIdx);
+			if (lineCnt === -1) {
+				lineCnt = allLines.length; // clipped rect inside the last line: keep it
 			}
-			parent.removeChild(xx);
-			return lines.length;
-		} else {
-			return rects.length;
 		}
+		if (lineCnt === 0) {
+			return 0; // everything clipped
+		}
+		const breaks = findLineBreaks(textNode, allLines.slice(0, lineCnt + 1));
+		// the end of the last kept line: the start of the first clipped line or the end of the text
+		if (breaks.length === lineCnt) {
+			breaks.push(textNode.length);
+		}
+		const lines = splitTextByLines(xx, textNode.nodeValue, breaks);
+		const parent = xx.parentElement;
+		for (const line of lines) {
+			parent.insertBefore(line, xx);
+		}
+		parent.removeChild(xx);
+		return lines.length;
 	}
 
 	/**
-	 * Splits the text content of a given element based on the client rectangles.
+	 * Splits the text into XL elements at the given offsets.
 	 *
-	 * @param {Element} parent the parent element of the text node
+	 * @param {Element} parent the original text element (for the XPath)
 	 * @param {string} text the text content to be split
-	 * @param {*} rects element client rectangles to be used for splitting
-	 * @param {number|null} endOffset character offset to use as the end of the last
-	 *        line; pass null to use the full text length (no clipping)
+	 * @param {number[]} breaks line start offsets followed by the end offset
 	 */
-	function splitTextByLines(parent, text, rects, endOffset) {
-		var breaks = [];
-		var lastY = -Infinity;
-		for (var i = 0; i < rects.length; i++) {
-			var rect = rects[i];
-			var ofs = getCaretOffset(rect.x + 1, rect.y + rect.height / 2);
-			if (ofs !== null && rect.y !== lastY) {
-				breaks.push(ofs);
-				lastY = rect.y;
-			}
-		}
-		// endOffset must be strictly greater than the last recorded break; otherwise
-		// text.substring(lastBreak, endOffset) would produce empty or swapped content
-		// (JS substring swaps args when end < start).
-		const lastBreak = breaks.length > 0 ? breaks[breaks.length - 1] : 0;
-		breaks.push(endOffset !== null && endOffset > lastBreak ? endOffset : text.length);
-		//split to elements
+	function splitTextByLines(parent, text, breaks) {
 		var lines = [];
 		for (var i = 0; i < breaks.length - 1; i++) {
-			var subtext = text.substring(breaks[i], breaks[i + 1]);
-			var line = document.createElement(LINE_CONT);
-			line.FLXPath = parent.FLXPath;
-			line.appendChild(document.createTextNode(subtext));
-			lines.push(line);
+			if (breaks[i + 1] > breaks[i]) { // skip empty lines
+				var line = document.createElement(LINE_CONT);
+				line.FLXPath = parent.FLXPath;
+				line.appendChild(document.createTextNode(text.substring(breaks[i], breaks[i + 1])));
+				lines.push(line);
+			}
 		}
 		return lines;
 	}
@@ -233,7 +267,21 @@ var fitlayoutScrollEnabled = false;
 		}
 	}
 
+	/**
+	 * Makes the inserted XX/XL elements behave like the raw text nodes they replace:
+	 * author rules matching any element (e.g. `.grid > *`, `p > * { width: 100% }`)
+	 * would otherwise apply to them and change the layout. The :not(#id) parts only
+	 * raise the specificity above typical author !important rules.
+	 */
+	function neutralizeWrappers() {
+		const sel = ':not(#fl-n1):not(#fl-n2):not(#fl-n3)';
+		const style = document.createElement('style');
+		style.textContent = TEXT_CONT + sel + ', ' + LINE_CONT + sel + ' { all: unset !important; }';
+		(document.head || document.documentElement).appendChild(style);
+	}
+
 	markXPaths(document.body, '//body[1]');
+	neutralizeWrappers();
 	unmix(document.body);
 	var xxs = Array.from(document.getElementsByTagName(TEXT_CONT));
 
