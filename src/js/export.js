@@ -75,10 +75,9 @@ function fitlayoutExportBoxes() {
 	 * 
 	 * @param {*} e the source element
 	 * @param {*} style computed element style
-	 * @param {*} boxOffset the index of the first rectangle of the element within the parent node
 	 */
-	function createBoxes(e, style, boxOffset) {
-		e.fitlayoutID = []; //box IDs for the individual boxes
+	function createBoxes(e, style) {
+		e.fitlayoutBoxes = []; //the generated boxes (one per line): {id, rect}
 		let rects = Array.from(e.getClientRects());
 		// find the lines
 		let lineStart = 0;
@@ -89,7 +88,7 @@ function fitlayoutExportBoxes() {
 			const rect = rects[i];
 			// detect line breaks
 			if (i > lineStart && rect.y != lastY) {
-				createLineBox(e, style, rects, lineStart, i, boxOffset, ret);
+				createLineBox(e, style, rects, lineStart, i, ret);
 				// start the next line
 				lineStart = i;
 			}
@@ -97,7 +96,7 @@ function fitlayoutExportBoxes() {
 		}
 		//finish the last line
 		if (i > lineStart) {
-			createLineBox(e, style, rects, lineStart, i, boxOffset, ret);
+			createLineBox(e, style, rects, lineStart, i, ret);
 		}
 
 		return ret;
@@ -112,23 +111,20 @@ function fitlayoutExportBoxes() {
 	 * @param {*} rects element rectangles
 	 * @param {*} lineStart the index of the first rectangle to use
 	 * @param {*} lineEnd the index of the first rectangle that is not included
-	 * @param {*} boxOffset the index of the first rectangle of the element within the parent node
 	 * @param {*} ret the results collection to add the box to
 	 */
-	function createLineBox(e, style, rects, lineStart, lineEnd, boxOffset, ret)
+	function createLineBox(e, style, rects, lineStart, lineEnd, ret)
 	{
 		// compute the bounding box for the line boxes
 		const linebox = getSuperRect(rects.slice(lineStart, lineEnd));
 		if (rects.length === 1 || (linebox.width > 0 && linebox.height > 0)) { // skip empty boxes in multi-rectangle elements
 			// create the box
-			const box = createBox(e, style, linebox, lineStart + boxOffset);
+			const box = createBox(e, style, linebox);
 			box.istart = lineStart;
 			box.iend = lineEnd;
 			ret.push(box);
-			// put the references to generated boxes to the source element
-			for (let j = lineStart; j < lineEnd; j++) {
-				e.fitlayoutID.push(box.id);
-			}
+			// put the reference to the generated box to the source element
+			e.fitlayoutBoxes.push({ id: box.id, rect: linebox });
 		}
 	}
 
@@ -138,9 +134,8 @@ function fitlayoutExportBoxes() {
 	 * @param {*} e the source element
 	 * @param {*} style computed style of the element
 	 * @param {*} srect bounding 'super rectangle' of the rectangles that should be considered 
-	 * @param {*} boxIndex the index of the first rectangle within the parent node
 	 */
-	function createBox(e, style, srect, boxIndex) {
+	function createBox(e, style, srect) {
 		let ret = {};
 		ret.id = nextId++;
 		ret.xpath = e.FLXPath;
@@ -164,12 +159,12 @@ function fitlayoutExportBoxes() {
 		ret.hasBgImage = (style['background-image'] !== 'none');
 
 		if (e.offsetParent === undefined) { //special elements such as <svg>
-			ret.parent = getParentId(e.parentElement, boxIndex); //use parent instead of offsetParent
+			ret.parent = getParentId(e.parentElement, srect); //use parent instead of offsetParent
 		} else if (e.offsetParent !== null) {
-			ret.parent = getParentId(e.offsetParent, boxIndex);
+			ret.parent = getParentId(e.offsetParent, srect);
 		}
 		if (e.parentElement !== null) {
-			ret.domParent = getParentId(e.parentElement, boxIndex);
+			ret.domParent = getParentId(e.parentElement, srect);
 			if (e.parentElement.fitlayoutDecoration !== undefined) {
 				//use the propagated text decoration if any
 				decoration.underline |= e.parentElement.fitlayoutDecoration.underline;
@@ -249,23 +244,35 @@ function fitlayoutExportBoxes() {
 	}
 
 	/**
-	 * Finds an ID of a parent box in the parent element.
+	 * Finds an ID of a parent box in the parent element. An inline parent split to several
+	 * lines generates one box per line; the child box belongs to the line box that overlaps it
+	 * vertically the most (or the nearest one when there is no overlap). The child boxes cannot
+	 * be matched by their order: several child boxes may share a line of the parent.
 	 * 
 	 * @param {*} parentElem the parent element
-	 * @param {*} index the box index
+	 * @param {*} rect the bounding rectangle of the child box
 	 * @returns a parent box ID
 	 */
-	function getParentId(parentElem, index) {
-		const ids = parentElem.fitlayoutID;
-		if (ids) {
-			if (ids.length == 1) {
-				return ids[0]; //block parents
-			} else {
-				return ids[index]; //inline parents that generate multiple boxes
-			}
-		} else {
+	function getParentId(parentElem, rect) {
+		const boxes = parentElem.fitlayoutBoxes;
+		if (!boxes || boxes.length === 0) {
 			// this may occur for root element
 			return undefined;
+		} else if (boxes.length === 1) {
+			return boxes[0].id; //block parents and single-line inline parents
+		} else {
+			let best = boxes[0];
+			let bestOverlap = -Infinity;
+			for (const box of boxes) {
+				// vertical overlap; negative values give the (negated) distance
+				const overlap = Math.min(rect.y + rect.height, box.rect.y + box.rect.height)
+					- Math.max(rect.y, box.rect.y);
+				if (overlap > bestOverlap) {
+					best = box;
+					bestOverlap = overlap;
+				}
+			}
+			return best.id;
 		}
 	}
 
@@ -338,19 +345,18 @@ function fitlayoutExportBoxes() {
 	 * found in the subtree.
 	 * 
 	 * @param {*} root the DOM subtree root 
-	 * @param {*} boxOffset the index of the first rectangle generated by the root within its parent node (0 for block parents, >= 0 for inline parents)
 	 * @param {*} boxList the target list of boxes
 	 * @param {*} fontSet a set of known fonts that should be updated
 	 * @param {*} imageList a list of images that should be updated
 	 */
-	function processBoxes(root, boxOffset, boxList, fontSet, imageList) {
+	function processBoxes(root, boxList, fontSet, imageList) {
 
 		if (isVisibleElement(root)) {
 			// get the style
 			const style = window.getComputedStyle(root, null);
 			addFonts(style, fontSet);
 			// generate boxes
-			const boxes = createBoxes(root, style, boxOffset);
+			const boxes = createBoxes(root, style);
 			if (boxes.length > 0 && isTextElem(root)) {
 				boxes[0].text = root.innerText;
 			}
@@ -372,14 +378,9 @@ function fitlayoutExportBoxes() {
 
 			if (!isReplacedElement(root)) //do not process the contents of replaced boxes
 			{
-				const multipleBoxes = (root.getClientRects().length > 1);
-				let ofs = 0;
 				const children = root.childNodes;
 				for (let i = 0; i < children.length; i++) {
-					const boxcnt = processBoxes(children[i], ofs, boxList, fontSet, imageList);
-					if (multipleBoxes) {
-						ofs += boxcnt; //root generates multiple boxes - track the child box offsets
-					}
+					processBoxes(children[i], boxList, fontSet, imageList);
 				}
 			}
 
@@ -392,7 +393,7 @@ function fitlayoutExportBoxes() {
 	let boxes = [];
 	let images = [];
 	let fonts = new Set();
-	processBoxes(document.body, 0, boxes, fonts, images);
+	processBoxes(document.body, boxes, fonts, images);
 
 	let metadata = extractJsonLd(document);
 
