@@ -6,6 +6,32 @@
  * Converts the DOM tree to boxes and creates the output structure.
  */
 
+/**
+ * Computes the page size. The body size misses absolutely positioned content (e.g. a page
+ * wrapper with position:absolute makes the body 0 px high). The document scroll size covers it
+ * but it is never smaller than the viewport, so it is only used as far as the exported boxes
+ * reach. Boxes inside fixed-position elements are skipped: they are placed relative to the
+ * viewport (e.g. at the bottom of a tall viewport), not to the content.
+ */
+function getPageSize(boxes) {
+	const docWidth = document.documentElement.scrollWidth;
+	const docHeight = document.documentElement.scrollHeight;
+	let width = document.body.scrollWidth;
+	let height = document.body.scrollHeight;
+	let fixedPaths = [];
+	for (const box of boxes) {
+		if (fixedPaths.some(p => box.xpath.startsWith(p)))
+			continue;
+		if (box.css && box.css.includes('position:fixed')) {
+			fixedPaths.push(box.xpath + '/');
+			continue;
+		}
+		width = Math.max(width, Math.min(docWidth, Math.round(box.x + box.width)));
+		height = Math.max(height, Math.min(docHeight, Math.round(box.y + box.height)));
+	}
+	return { width: width, height: height };
+}
+
 function fitlayoutExportBoxes() {
 
 	const styleProps = [
@@ -370,10 +396,11 @@ function fitlayoutExportBoxes() {
 
 	let metadata = extractJsonLd(document);
 
+	const pageSize = getPageSize(boxes);
 	let ret = {
 		page: {
-			width: document.body.scrollWidth,
-			height: document.body.scrollHeight,
+			width: pageSize.width,
+			height: pageSize.height,
 			title: document.title,
 			url: location.href
 		},
