@@ -163,12 +163,13 @@ function fitlayoutExportBoxes() {
 		} else if (e.offsetParent !== null) {
 			ret.parent = getParentId(e.offsetParent, srect);
 		}
-		if (e.parentElement !== null) {
-			ret.domParent = getParentId(e.parentElement, srect);
-			if (e.parentElement.fitlayoutDecoration !== undefined) {
+		const domParent = getBoxParentElement(e);
+		if (domParent !== null) {
+			ret.domParent = getParentId(domParent, srect);
+			if (domParent.fitlayoutDecoration !== undefined) {
 				//use the propagated text decoration if any
-				decoration.underline |= e.parentElement.fitlayoutDecoration.underline;
-				decoration.lineThrough |= e.parentElement.fitlayoutDecoration.lineThrough;
+				decoration.underline |= domParent.fitlayoutDecoration.underline;
+				decoration.lineThrough |= domParent.fitlayoutDecoration.lineThrough;
 			}
 		}
 
@@ -212,6 +213,22 @@ function fitlayoutExportBoxes() {
 		}
 
 		return ret;
+	}
+
+	/**
+	 * Returns the nearest ancestor element that may own boxes: display:contents ancestors
+	 * generate no boxes and are skipped.
+	 * 
+	 * @param {*} e the source element
+	 */
+	function getBoxParentElement(e) {
+		let p = e.parentElement;
+		while (p !== null && p !== document.body
+				&& (!p.fitlayoutBoxes || p.fitlayoutBoxes.length === 0)
+				&& window.getComputedStyle(p, null).display === 'contents') {
+			p = p.parentElement;
+		}
+		return p;
 	}
 
 	/**
@@ -299,6 +316,12 @@ function fitlayoutExportBoxes() {
 			//special type element such as <svg> -- allow only known replaced elements
 			if (e.offsetParent === undefined) {
 				return isReplacedElement(e);
+			}
+
+			//display:contents elements generate no box (no rects, no offsetParent) but their
+			//contents is rendered: process the subtree, the element itself gets no box
+			if (window.getComputedStyle(e, null).display === 'contents') {
+				return true;
 			}
 
 			//elements not shown such as <noscript>

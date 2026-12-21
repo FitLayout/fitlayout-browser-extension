@@ -223,7 +223,8 @@ var fitlayoutScrollEnabled = false;
 
 	function isVisibleElement(e) {
 		if (e.nodeType == Node.ELEMENT_NODE) {
-			return (e.getClientRects().length > 0);
+			// display:contents elements have no rects of their own but their contents is rendered
+			return (e.getClientRects().length > 0 || window.getComputedStyle(e).display === 'contents');
 		}
 		return false;
 	}
